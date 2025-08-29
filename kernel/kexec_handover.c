@@ -18,6 +18,7 @@
 #include <linux/memblock.h>
 #include <linux/notifier.h>
 #include <linux/page-isolation.h>
+#include <linux/mm_types.h>
 
 #include <asm/early_ioremap.h>
 
@@ -45,6 +46,242 @@ static int __init kho_parse_enable(char *p)
 	return kstrtobool(p, &kho_enable);
 }
 early_param("kho", kho_parse_enable);
+
+/*
+ * KHO Page table
+ */
+
+/*
+ * One byte in the bitmap table represents 8 * PAGE_SIZE memory pages,
+ * one bitmap table has one PAGE_SIZE bytes.
+ */
+#define BITMAP_TABLE_SHIFT(_order) (PAGE_SHIFT + PAGE_SHIFT + 3 + _order)
+#define BITMAP_TABLE_MASK(_order) ((1ULL << BITMAP_TABLE_SHIFT(_order)) - 1)
+#define PRESERVED_PAGE_OFFSET_SHIFT(_order) (PAGE_SHIFT + _order)
+#define PAGE_TABLE_SHIFT_PER_LEVEL (ilog2(PAGE_SIZE / sizeof(unsigned long)))
+#define PAGE_TABLE_LEVEL_MASK ((1ULL << PAGE_TABLE_SHIFT_PER_LEVEL) - 1)
+
+#define PTR_PER_LEVEL (PAGE_SIZE / sizeof(unsigned long))
+
+typedef unsigned long kho_pgt_desc_t;
+
+struct kho_bitmap_table {
+//	unsigned long bitmaps[PAGE_SIZE / sizeof(unsigned long)];
+	u8 bitmaps[PAGE_SIZE];
+};
+
+struct kho_page_table {
+  kho_pgt_desc_t tables[PTR_PER_LEVEL];
+};
+
+struct kho_order_table {
+  kho_pgt_desc_t  orders[10];  /* JXX max page orders */
+};
+
+static struct kho_order_table kho_order_table;
+
+
+static unsigned long kho_page_table_level_shift(int level, int order)
+{
+	/*
+	 * At level 1 (bitmap), do not need to shift.
+	 * Starts from level 2, shift number of bits of BITMAP_TABLE_SHIFT(order).
+	 * Then for each upper level, shift PAGE_TABLE_SHIFT_PER_LEVEL bits.
+	 */
+	return BITMAP_TABLE_SHIFT(order) + PAGE_TABLE_SHIFT_PER_LEVEL * (level - 2);
+}
+
+static int kho_get_bitmap_table_index(unsigned long pa, int order)
+{
+	unsigned long idx = pa >> (PAGE_SHIFT + 3 + order);
+
+	return idx;
+}
+
+static int kho_get_page_table_index(unsigned long pa, int order, int level)
+{
+	unsigned long high_addr;
+	unsigned long page_table_offset;
+	unsigned long shift;
+
+	if (level == 1) {
+		return kho_get_bitmap_table_index(pa, order);
+	}
+
+	shift = kho_page_table_level_shift(level, order);
+	high_addr = pa >> shift;
+
+	page_table_offset = high_addr & PAGE_TABLE_LEVEL_MASK;
+	return page_table_offset;
+}
+
+static int kho_table_level(int order)
+{
+	unsigned long bits_to_resolve;
+
+	/* We just need 1 bitmap table to cover all addresses */
+	if (BITMAP_TABLE_SHIFT(order) >= 64) {
+		return 1;
+	}
+
+	bits_to_resolve = 64 - BITMAP_TABLE_SHIFT(order);
+
+	printk("JXX: %s@%d: bits_to_resolve %lu, BITMAP_TABLE_SHIFT(%d) %d, PAGE_TABLE_SHIFT_PER_LEVEL %d\n",
+	       __func__, __LINE__,
+	       bits_to_resolve,
+	       order, BITMAP_TABLE_SHIFT(order),
+	       PAGE_TABLE_SHIFT_PER_LEVEL);
+
+
+	/*
+	 * The level we need is the bits to resolve over the bits a page tabel
+	 * can resolve. Get the ceiling as ceil(a/b) = (a + b - 1) / b.
+	 * Total level is the all table levels plus the buttom
+	 *  bitmap level.
+	 */
+	return (bits_to_resolve + PAGE_TABLE_SHIFT_PER_LEVEL - 1)
+		/ PAGE_TABLE_SHIFT_PER_LEVEL + 1;
+}
+
+static struct kho_page_table *kho_alloc_page_table(void)
+{
+	return (struct kho_page_table *)get_zeroed_page(GFP_KERNEL);
+}
+
+static u8 __my_set_bit(u8 byte, int n) {
+	// Check if n is a valid bit position for a byte (0-7).
+	// If not, return the original byte unchanged.
+	if (n < 0 || n >= 8) {
+		return byte;
+	}
+
+	// Create a mask with a 1 at the n-th position and apply it with OR.
+	return byte | (1 << n);
+}
+
+
+static void kho_set_preserved_page_bit(struct kho_bitmap_table *bitmap_table,
+                                unsigned long pa, int order)
+{
+	int bitmap_table_index = kho_get_bitmap_table_index(pa, order);
+	int offset;
+
+	offset = (pa >> PRESERVED_PAGE_OFFSET_SHIFT(order)) & 0x07;
+
+	/* JXXX set_bit set for unsigned long, need change the bitmap
+	 * from byte array to long array*/
+//	set_bit(offset, &bitmap_table->bitmaps[bitmap_table_index]);
+
+	bitmap_table->bitmaps[bitmap_table_index] = 
+		__my_set_bit(bitmap_table->bitmaps[bitmap_table_index], offset);
+}
+
+static kho_pgt_desc_t __kho_preserve_page_table(unsigned long pa, int order)
+{
+	int num_table_level = kho_table_level(order);
+	struct kho_page_table *top;
+	struct kho_page_table *cur;;
+	struct kho_page_table *next;
+	struct kho_bitmap_table *bitmap_table;
+	int i, page_table_index;
+
+	if (!kho_order_table.orders[order]) {
+		cur = kho_alloc_page_table();
+		kho_order_table.orders[order] = (kho_pgt_desc_t)cur;
+	}
+
+	cur = (struct kho_page_table *)kho_order_table.orders[order];
+
+	top = cur;
+
+	/* Go from high level tables to low level tables */
+	for (i = num_table_level; i > 1; i--) {
+		page_table_index = kho_get_page_table_index(pa, order, i);
+
+		if (!cur->tables[page_table_index]) {
+			next = kho_alloc_page_table();
+			cur->tables[page_table_index] = (kho_pgt_desc_t)next;
+		} else {
+			next = (struct kho_page_table *)cur->tables[page_table_index];
+		}
+
+		cur = next;
+	}
+
+	/* Cur is now pointing to the level 1 bitmap table */
+	bitmap_table = (struct kho_bitmap_table *) cur;
+	kho_set_preserved_page_bit(bitmap_table,
+				   pa & BITMAP_TABLE_MASK(order),
+				   order);
+
+	return (kho_pgt_desc_t)top;
+}
+
+static kho_pgt_desc_t kho_preserve_page_table(unsigned long pfn, int order)
+{
+	unsigned long pa = PFN_PHYS(pfn);
+
+	return __kho_preserve_page_table(pa, order);
+}
+
+static int __kho_walk_tables(int order, int level,
+                      struct kho_page_table *cur, u64 pa)
+{
+	struct kho_page_table *next;
+	struct kho_bitmap_table *bitmap_table;
+	int i, j;
+	u8 bitmap;
+	int bitmap_set = 0;
+	u64 addr_offset;
+	int order_factor = 1 << order;
+
+	if (level == 1) {
+		bitmap_table = (struct kho_bitmap_table *)cur;
+		for (i = 0; i < PAGE_SIZE; i++) {
+			bitmap = bitmap_table->bitmaps[i];
+			for (j = 0; j < 8; j++) {
+				if (bitmap & (1 << j)) {
+					addr_offset = (i * 8 * PAGE_SIZE) + (j * PAGE_SIZE * order_factor);
+					printk("JXX >>>> bitmap %d, bit %d, pa 0x%llx\n",
+					       i, j, addr_offset + pa);
+					bitmap_set = 1;
+				}
+			}
+		}
+		return bitmap_set;
+	}
+
+	for (i = 0; i < PTR_PER_LEVEL; i++) {
+		if (cur->tables[i]) {
+			next = (struct kho_page_table *)cur->tables[i];
+			addr_offset = i;
+			addr_offset <<= kho_page_table_level_shift(level, order);
+			printk("JXX: %s@%d: i %d, addr_offset 0x%llx, pa 0x%llx, kho_page_table_level_shift %ld\n", __func__, __LINE__,
+			       i, addr_offset,
+			       pa, kho_page_table_level_shift(level, order));
+
+			bitmap_set = __kho_walk_tables(order, level - 1, next, addr_offset + pa);
+			if (bitmap_set) {
+				printk("JXX: level %d\n", level);
+			}
+		}
+	}
+
+	return bitmap_set;
+}
+
+static void kho_walk_tables(int order)
+{
+	int num_table_level = kho_table_level(order);
+	struct kho_page_table *top =
+		(struct kho_page_table *) kho_order_table.orders[order];
+
+	if (top)
+		__kho_walk_tables(order, num_table_level, top, 0);
+}
+
+
+//// JXX END KHO PAGE TABLE
 
 /*
  * Keep track of memory that is to be preserved across KHO.
@@ -640,6 +877,9 @@ struct kho_out {
 
 	struct kho_serialization ser;
 	bool finalized;
+
+	/* JXXX page table test */
+	u64 request_page_addr;
 };
 
 static struct kho_out kho_out = {
@@ -652,6 +892,7 @@ static struct kho_out kho_out = {
 		},
 	},
 	.finalized = false,
+	.request_page_addr = 0,
 };
 
 int register_kho_notifier(struct notifier_block *nb)
@@ -683,6 +924,8 @@ int kho_preserve_folio(struct folio *folio)
 
 	if (kho_out.finalized)
 		return -EBUSY;
+
+	kho_preserve_page_table(pfn, order);
 
 	return __kho_preserve_order(track, pfn, order);
 }
@@ -881,6 +1124,25 @@ unlock:
 DEFINE_DEBUGFS_ATTRIBUTE(fops_kho_out_finalize, kho_out_finalize_get,
 			 kho_out_finalize_set, "%llu\n");
 
+/* JXXX PAGE table test */
+static int kho_out_request_page_set(void *data, u64 val)
+{
+	kho_out.request_page_addr = val;
+	__kho_preserve_page_table(val, 0);
+	return 0;
+
+}
+static int kho_out_request_page_get(void *data, u64 *val)
+{
+	*val = kho_out.request_page_addr;
+	kho_walk_tables(0);
+	return 0;
+
+}
+DEFINE_DEBUGFS_ATTRIBUTE(fops_kho_out_request_page, kho_out_request_page_get,
+			 kho_out_request_page_set, "%llx\n");
+
+
 static int scratch_phys_show(struct seq_file *m, void *v)
 {
 	for (int i = 0; i < kho_scratch_cnt; i++)
@@ -923,6 +1185,11 @@ static __init int kho_out_debugfs_init(void)
 
 	f = debugfs_create_file("finalize", 0600, dir, NULL,
 				&fops_kho_out_finalize);
+
+	/* JXXX page table test */
+	f = debugfs_create_file("request_page", 0600, dir, NULL,
+				&fops_kho_out_request_page);
+
 	if (IS_ERR(f))
 		goto err_rmdir;
 
