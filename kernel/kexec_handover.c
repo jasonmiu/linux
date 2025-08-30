@@ -63,6 +63,8 @@ early_param("kho", kho_parse_enable);
 
 #define PTR_PER_LEVEL (PAGE_SIZE / sizeof(unsigned long))
 
+#define PROP_PRESERVED_ORDER_TABLE "preserved-order-table"
+
 typedef unsigned long kho_pgt_desc_t;
 
 struct kho_bitmap_table {
@@ -71,14 +73,14 @@ struct kho_bitmap_table {
 };
 
 struct kho_page_table {
-  kho_pgt_desc_t tables[PTR_PER_LEVEL];
+	kho_pgt_desc_t tables[PTR_PER_LEVEL];
 };
 
 struct kho_order_table {
-  kho_pgt_desc_t  orders[10];  /* JXX max page orders */
+	kho_pgt_desc_t  orders[10];  /* JXX max page orders */
 };
 
-static struct kho_order_table kho_order_table;
+static struct kho_order_table *kho_order_table = NULL;
 
 
 static unsigned long kho_page_table_level_shift(int level, int order)
@@ -176,6 +178,16 @@ static void kho_set_preserved_page_bit(struct kho_bitmap_table *bitmap_table,
 		__my_set_bit(bitmap_table->bitmaps[bitmap_table_index], offset);
 }
 
+static kho_pgt_desc_t kho_pgt_desc(struct kho_page_table *va)
+{
+	return (kho_pgt_desc_t)virt_to_phys(va);
+}
+
+static struct kho_page_table *kho_page_table(kho_pgt_desc_t desc)
+{
+	return (struct kho_page_table *)phys_to_virt(desc);
+}
+
 static kho_pgt_desc_t __kho_preserve_page_table(unsigned long pa, int order)
 {
 	int num_table_level = kho_table_level(order);
@@ -184,14 +196,21 @@ static kho_pgt_desc_t __kho_preserve_page_table(unsigned long pa, int order)
 	struct kho_page_table *next;
 	struct kho_bitmap_table *bitmap_table;
 	int i, page_table_index;
+	kho_pgt_desc_t page_table_desc;
 
-	if (!kho_order_table.orders[order]) {
-		cur = kho_alloc_page_table();
-		kho_order_table.orders[order] = (kho_pgt_desc_t)cur;
+	if (!kho_order_table) {
+		kho_order_table =
+			(struct kho_order_table *)
+			kzalloc(PAGE_SIZE, GFP_KERNEL);
 	}
 
-	cur = (struct kho_page_table *)kho_order_table.orders[order];
+	if (!kho_order_table->orders[order]) {
+		cur = kho_alloc_page_table();
+		page_table_desc = kho_pgt_desc(cur);
+		kho_order_table->orders[order] = page_table_desc;
+	}
 
+	cur = kho_page_table(kho_order_table->orders[order]);
 	top = cur;
 
 	/* Go from high level tables to low level tables */
@@ -200,9 +219,9 @@ static kho_pgt_desc_t __kho_preserve_page_table(unsigned long pa, int order)
 
 		if (!cur->tables[page_table_index]) {
 			next = kho_alloc_page_table();
-			cur->tables[page_table_index] = (kho_pgt_desc_t)next;
+			cur->tables[page_table_index] = kho_pgt_desc(next);
 		} else {
-			next = (struct kho_page_table *)cur->tables[page_table_index];
+			next = kho_page_table(cur->tables[page_table_index]);
 		}
 
 		cur = next;
@@ -217,7 +236,8 @@ static kho_pgt_desc_t __kho_preserve_page_table(unsigned long pa, int order)
 	return (kho_pgt_desc_t)top;
 }
 
-static kho_pgt_desc_t kho_preserve_page_table(unsigned long pfn, int order)
+/* JXX TODO: to be used with folio which takes PFN */
+[[maybe_unused]]static kho_pgt_desc_t kho_preserve_page_table(unsigned long pfn, int order)
 {
 	unsigned long pa = PFN_PHYS(pfn);
 
@@ -253,7 +273,7 @@ static int __kho_walk_tables(int order, int level,
 
 	for (i = 0; i < PTR_PER_LEVEL; i++) {
 		if (cur->tables[i]) {
-			next = (struct kho_page_table *)cur->tables[i];
+			next = kho_page_table(cur->tables[i]);
 			addr_offset = i;
 			addr_offset <<= kho_page_table_level_shift(level, order);
 			printk("JXX: %s@%d: i %d, addr_offset 0x%llx, pa 0x%llx, kho_page_table_level_shift %ld\n", __func__, __LINE__,
@@ -274,7 +294,7 @@ static void kho_walk_tables(int order)
 {
 	int num_table_level = kho_table_level(order);
 	struct kho_page_table *top =
-		(struct kho_page_table *) kho_order_table.orders[order];
+		top = kho_page_table(kho_order_table->orders[order]);
 
 	if (top)
 		__kho_walk_tables(order, num_table_level, top, 0);
@@ -591,6 +611,8 @@ static void __init kho_mem_deserialize(const void *fdt)
 	const phys_addr_t *mem;
 	int len;
 
+	struct kho_order_table *order_table;
+
 	mem = fdt_getprop(fdt, 0, PROP_PRESERVED_MEMORY_MAP, &len);
 
 	if (!mem || len != sizeof(*mem)) {
@@ -599,14 +621,58 @@ static void __init kho_mem_deserialize(const void *fdt)
 	}
 
 	chunk = *mem ? phys_to_virt(*mem) : NULL;
+
+	printk("JXX: %s@%d: mem value 0x%llu, chunk va %llx\n", __func__, __LINE__,
+	       *mem,
+	       (u64)chunk);
+
 	while (chunk) {
 		unsigned int i;
+
+		printk("JXX: %s@%d: hdr.num_elmes %d, i %d\n", __func__, __LINE__, chunk->hdr.order, i);
 
 		for (i = 0; i != chunk->hdr.num_elms; i++)
 			deserialize_bitmap(chunk->hdr.order,
 					   &chunk->bitmaps[i]);
 		chunk = KHOSER_LOAD_PTR(chunk->hdr.next);
 	}
+
+	/* JXXX test page table */
+	mem = fdt_getprop(fdt, 0, PROP_PRESERVED_ORDER_TABLE, &len);
+	if (!mem || len != sizeof(*mem)) {
+		pr_err("failed to get preserved order table\n");
+		return;
+	}
+
+	/* JXXX only show order 0. and the kho_walk_tables() assume using global
+	 * kho_order_table. Not true after reboot, should fix.
+	 */
+	order_table = *mem ?
+		(struct kho_order_table *)phys_to_virt(*mem) :
+		NULL;
+
+	if (!order_table)
+		return;
+
+	if (!order_table->orders[0]) {
+		pr_info("Does not preserved any KHO page table in order 0\n");
+		return;
+	}
+
+	printk("JXX: %s@%d: mem value 0x%llu, order_table va 0x%llx",
+	       __func__, __LINE__,
+	       *mem,
+	       (u64)order_table);
+
+
+#if 1
+	int num_table_level = kho_table_level(0);
+	struct kho_page_table *top =
+		top = kho_page_table(order_table->orders[0]);
+	__kho_walk_tables(0, num_table_level, top, 0);
+#endif
+
+
 }
 
 /*
@@ -925,8 +991,6 @@ int kho_preserve_folio(struct folio *folio)
 	if (kho_out.finalized)
 		return -EBUSY;
 
-	kho_preserve_page_table(pfn, order);
-
 	return __kho_preserve_order(track, pfn, order);
 }
 EXPORT_SYMBOL_GPL(kho_preserve_folio);
@@ -1037,6 +1101,7 @@ static int kho_finalize(void)
 	int err = 0;
 	u64 *preserved_mem_map;
 	void *fdt = page_to_virt(kho_out.ser.fdt);
+	u64 *preserved_order_table;
 
 	err |= fdt_create(fdt, PAGE_SIZE);
 	err |= fdt_finish_reservemap(fdt);
@@ -1068,6 +1133,20 @@ static int kho_finalize(void)
 		goto abort;
 
 	*preserved_mem_map = (u64)virt_to_phys(kho_out.ser.preserved_mem_map);
+
+	/* JXX add order table memory address */
+	err |= fdt_property_placeholder(fdt, PROP_PRESERVED_ORDER_TABLE,
+					sizeof(*preserved_order_table),
+					(void **)&preserved_order_table);
+	*preserved_order_table = (u64)virt_to_phys(kho_order_table);
+
+	printk("JXX: %s@%d: preserved_mem_map value 0x%llx, preserved_order_table value 0x%llx\n", __func__, __LINE__,
+	       *preserved_mem_map, *preserved_order_table);
+
+	if (kho_order_table)
+		printk("JXX: %s@%d: kho_order_table->order[0] 0x%llx\n", __func__, __LINE__,
+		       (u64)kho_order_table->orders[0]);
+
 
 	err |= fdt_end_node(fdt);
 	err |= fdt_finish(fdt);
