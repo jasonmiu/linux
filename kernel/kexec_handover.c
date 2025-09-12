@@ -68,8 +68,7 @@ early_param("kho", kho_parse_enable);
 typedef unsigned long kho_pgt_desc_t;
 
 struct kho_bitmap_table {
-//	unsigned long bitmaps[PAGE_SIZE / sizeof(unsigned long)];
-	u8 bitmaps[PAGE_SIZE];
+	u64 bitmaps[PAGE_SIZE / sizeof(u64)];
 };
 
 struct kho_page_table {
@@ -95,7 +94,8 @@ static unsigned long kho_page_table_level_shift(int level, int order)
 
 static int kho_get_bitmap_table_index(unsigned long pa, int order)
 {
-	unsigned long idx = pa >> (PAGE_SHIFT + 3 + order);
+	/* 4KB (12bits of addr) + 8B per entries (6bits of addr) + order bits */
+	unsigned long idx = pa >> (PAGE_SHIFT + 6 + order);
 
 	return idx;
 }
@@ -150,32 +150,17 @@ static struct kho_page_table *kho_alloc_page_table(void)
 	return (struct kho_page_table *)get_zeroed_page(GFP_KERNEL);
 }
 
-static u8 __my_set_bit(u8 byte, int n) {
-	// Check if n is a valid bit position for a byte (0-7).
-	// If not, return the original byte unchanged.
-	if (n < 0 || n >= 8) {
-		return byte;
-	}
-
-	// Create a mask with a 1 at the n-th position and apply it with OR.
-	return byte | (1 << n);
-}
-
-
 static void kho_set_preserved_page_bit(struct kho_bitmap_table *bitmap_table,
-                                unsigned long pa, int order)
+				       unsigned long pa, int order)
 {
 	int bitmap_table_index = kho_get_bitmap_table_index(pa, order);
 	int offset;
 
-	offset = (pa >> PRESERVED_PAGE_OFFSET_SHIFT(order)) & 0x07;
+	/* For the last 64bits of the physical address */
+	offset = (pa >> PRESERVED_PAGE_OFFSET_SHIFT(order)) & 0x3f;
 
-	/* JXXX set_bit set for unsigned long, need change the bitmap
-	 * from byte array to long array*/
-//	set_bit(offset, &bitmap_table->bitmaps[bitmap_table_index]);
-
-	bitmap_table->bitmaps[bitmap_table_index] = 
-		__my_set_bit(bitmap_table->bitmaps[bitmap_table_index], offset);
+	set_bit(offset,
+		(unsigned long *)&bitmap_table->bitmaps[bitmap_table_index]);
 }
 
 static kho_pgt_desc_t kho_pgt_desc(struct kho_page_table *va)
@@ -250,18 +235,18 @@ static int __kho_walk_tables(int order, int level,
 	struct kho_page_table *next;
 	struct kho_bitmap_table *bitmap_table;
 	int i, j;
-	u8 bitmap;
+	u64 bitmap;
 	int bitmap_set = 0;
 	u64 addr_offset;
 	int order_factor = 1 << order;
 
 	if (level == 1) {
 		bitmap_table = (struct kho_bitmap_table *)cur;
-		for (i = 0; i < PAGE_SIZE; i++) {
+		for (i = 0; i < (PAGE_SIZE / sizeof(unsigned long)); i++) {
 			bitmap = bitmap_table->bitmaps[i];
-			for (j = 0; j < 8; j++) {
-				if (bitmap & (1 << j)) {
-					addr_offset = (i * 8 * PAGE_SIZE) + (j * PAGE_SIZE * order_factor);
+			for (j = 0; j < 64; j++) {
+				if (bitmap & (1ULL << j)) {
+					addr_offset = (i * 64 * PAGE_SIZE) + (j * PAGE_SIZE * order_factor);
 					printk("JXX >>>> bitmap %d, bit %d, pa 0x%llx\n",
 					       i, j, addr_offset + pa);
 					bitmap_set = 1;
@@ -276,14 +261,12 @@ static int __kho_walk_tables(int order, int level,
 			next = kho_page_table(cur->tables[i]);
 			addr_offset = i;
 			addr_offset <<= kho_page_table_level_shift(level, order);
-			printk("JXX: %s@%d: i %d, addr_offset 0x%llx, pa 0x%llx, kho_page_table_level_shift %ld\n", __func__, __LINE__,
+			printk("JXX: %s@%d: level %d, i %d, addr_offset 0x%llx, pa 0x%llx, kho_page_table_level_shift %ld\n", __func__, __LINE__,
+			       level,
 			       i, addr_offset,
 			       pa, kho_page_table_level_shift(level, order));
 
 			bitmap_set = __kho_walk_tables(order, level - 1, next, addr_offset + pa);
-			if (bitmap_set) {
-				printk("JXX: level %d\n", level);
-			}
 		}
 	}
 
