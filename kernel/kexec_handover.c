@@ -79,6 +79,11 @@ struct kho_order_table {
 	kho_pgt_desc_t  orders[10];  /* JXX max page orders */
 };
 
+/* JXXX: TODO draw a dia to show the tables structure */
+/*
+ * The memory pointed by kho_order_table
+ * will be passed to the next kernel after kexec
+ */
 static struct kho_order_table *kho_order_table = NULL;
 
 
@@ -183,11 +188,14 @@ static kho_pgt_desc_t __kho_preserve_page_table(unsigned long pa, int order)
 	int i, page_table_index;
 	kho_pgt_desc_t page_table_desc;
 
+	/* JXXX moved to kho_init() */
+#if 0
 	if (!kho_order_table) {
 		kho_order_table =
 			(struct kho_order_table *)
 			kzalloc(PAGE_SIZE, GFP_KERNEL);
 	}
+#endif
 
 	if (!kho_order_table->orders[order]) {
 		cur = kho_alloc_page_table();
@@ -230,7 +238,7 @@ static kho_pgt_desc_t __kho_preserve_page_table(unsigned long pa, int order)
 }
 
 static int __kho_walk_tables(int order, int level,
-                      struct kho_page_table *cur, u64 pa)
+			     struct kho_page_table *cur, u64 pa)
 {
 	struct kho_page_table *next;
 	struct kho_bitmap_table *bitmap_table;
@@ -275,12 +283,17 @@ static int __kho_walk_tables(int order, int level,
 
 static void kho_walk_tables(int order)
 {
-	int num_table_level = kho_table_level(order);
-	struct kho_page_table *top =
-		top = kho_page_table(kho_order_table->orders[order]);
+	int num_table_level;
+	struct kho_page_table *top;
+	if (!kho_order_table->orders[order])
+		return;
 
-	if (top)
+	top = kho_page_table(kho_order_table->orders[order]);
+	if (top) {
+		num_table_level = kho_table_level(order);
 		__kho_walk_tables(order, num_table_level, top, 0);
+	}
+
 }
 
 
@@ -570,7 +583,7 @@ err_free:
 	return -ENOMEM;
 }
 
-static void __init deserialize_bitmap(unsigned int order,
+[[maybe_unused]]static void __init deserialize_bitmap(unsigned int order,
 				      struct khoser_mem_bitmap_ptr *elm)
 {
 	struct kho_mem_phys_bits *bitmap = KHOSER_LOAD_PTR(elm->bitmap);
@@ -590,12 +603,15 @@ static void __init deserialize_bitmap(unsigned int order,
 
 static void __init kho_mem_deserialize(const void *fdt)
 {
-	struct khoser_mem_chunk *chunk;
+//	struct khoser_mem_chunk *chunk;
 	const phys_addr_t *mem;
 	int len;
 
 	struct kho_order_table *order_table;
 
+	/* JXXX No longer preserve the linked list PROP_PRESERVED_MEMORY_MAP */
+	/* Going to be removed */
+#if 0
 	mem = fdt_getprop(fdt, 0, PROP_PRESERVED_MEMORY_MAP, &len);
 
 	if (!mem || len != sizeof(*mem)) {
@@ -619,6 +635,7 @@ static void __init kho_mem_deserialize(const void *fdt)
 					   &chunk->bitmaps[i]);
 		chunk = KHOSER_LOAD_PTR(chunk->hdr.next);
 	}
+#endif
 
 	/* JXXX test page table */
 	mem = fdt_getprop(fdt, 0, PROP_PRESERVED_ORDER_TABLE, &len);
@@ -655,7 +672,14 @@ static void __init kho_mem_deserialize(const void *fdt)
 	__kho_walk_tables(0, num_table_level, top, 0);
 #endif
 
-
+	/* JXXX hack to reserve the FDT page, should be marked from the first kernel */
+	{
+		phys_addr_t fdt_pa = virt_to_phys((volatile void *)fdt);
+		struct page *page = phys_to_page(fdt_pa);
+		memblock_reserve(fdt_pa, PAGE_SIZE);
+		memblock_reserved_mark_noinit(fdt_pa, PAGE_SIZE);
+		page->private = 0;
+	}
 }
 
 /*
@@ -1079,60 +1103,56 @@ static int kho_abort(void)
 	return err;
 }
 
-static int kho_finalize(void)
+[[maybe_unused]]static int kho_finalize(void)
 {
 	int err = 0;
-	u64 *preserved_mem_map;
 	void *fdt = page_to_virt(kho_out.ser.fdt);
-	u64 *preserved_order_table;
+	int offset;
 
-	err |= fdt_create(fdt, PAGE_SIZE);
-	err |= fdt_finish_reservemap(fdt);
-	err |= fdt_begin_node(fdt, "");
-	err |= fdt_property_string(fdt, "compatible", KHO_FDT_COMPATIBLE);
-	/**
-	 * Reserve the preserved-memory-map property in the root FDT, so
-	 * that all property definitions will precede subnodes created by
-	 * KHO callers.
-	 */
-	err |= fdt_property_placeholder(fdt, PROP_PRESERVED_MEMORY_MAP,
-					sizeof(*preserved_mem_map),
-					(void **)&preserved_mem_map);
-	if (err)
+	/* Re-open the fdt to make it writable */
+	err = fdt_open_into(fdt, fdt, PAGE_SIZE);
+	printk("JXX: %s@%d: err %d\n", __func__, __LINE__, err);
+
+	if (err < 0)
 		goto abort;
 
+	offset = fdt_path_offset(fdt, "/");
+	printk("JXX: %s@%d: err %d, offset %d\n", __func__, __LINE__, err, offset);
+	if (offset < 0) {
+		err = offset;
+		goto abort;
+	}
+
 	err = kho_preserve_folio(page_folio(kho_out.ser.fdt));
+	printk("JXX: %s@%d: err %d\n", __func__, __LINE__, err);
+
 	if (err)
 		goto abort;
 
 	err = blocking_notifier_call_chain(&kho_out.chain_head,
 					   KEXEC_KHO_FINALIZE, &kho_out.ser);
+		printk("JXX: %s@%d: err %d\n", __func__, __LINE__, err);
+
 	err = notifier_to_errno(err);
+	printk("JXX: %s@%d: err %d\n", __func__, __LINE__, err);
+
 	if (err)
 		goto abort;
 
 	err = kho_mem_serialize(&kho_out.ser);
+	printk("JXX: %s@%d: err %d\n", __func__, __LINE__, err);
+
 	if (err)
 		goto abort;
 
-	*preserved_mem_map = (u64)virt_to_phys(kho_out.ser.preserved_mem_map);
+	err = fdt_setprop_u64(fdt, offset, PROP_PRESERVED_MEMORY_MAP,
+			      (u64)virt_to_phys(kho_out.ser.preserved_mem_map));
+	printk("JXX: %s@%d: err %d\n", __func__, __LINE__, err);
 
-	/* JXX add order table memory address */
-	err |= fdt_property_placeholder(fdt, PROP_PRESERVED_ORDER_TABLE,
-					sizeof(*preserved_order_table),
-					(void **)&preserved_order_table);
-	*preserved_order_table = (u64)virt_to_phys(kho_order_table);
+	if (err)
+		goto abort;
 
-	printk("JXX: %s@%d: preserved_mem_map value 0x%llx, preserved_order_table value 0x%llx\n", __func__, __LINE__,
-	       *preserved_mem_map, *preserved_order_table);
-
-	if (kho_order_table)
-		printk("JXX: %s@%d: kho_order_table->order[0] 0x%llx\n", __func__, __LINE__,
-		       (u64)kho_order_table->orders[0]);
-
-
-	err |= fdt_end_node(fdt);
-	err |= fdt_finish(fdt);
+	err = fdt_finish(fdt);
 
 abort:
 	if (err) {
@@ -1159,6 +1179,7 @@ static int kho_out_finalize_set(void *data, u64 _val)
 
 	mutex_lock(&kho_out.lock);
 
+#if 0
 	if (val == kho_out.finalized) {
 		if (kho_out.finalized)
 			ret = -EEXIST;
@@ -1174,11 +1195,10 @@ static int kho_out_finalize_set(void *data, u64 _val)
 
 	if (ret)
 		goto unlock;
-
+#endif
 	kho_out.finalized = val;
 	ret = kho_out_update_debugfs_fdt();
 
-unlock:
 	mutex_unlock(&kho_out.lock);
 	return ret;
 }
@@ -1366,6 +1386,43 @@ err_rmdir:
 	return err;
 }
 
+static int kho_init_out_fdt(void)
+{
+	int err = 0;
+	void *fdt = page_to_virt(kho_out.ser.fdt);
+	u64 *preserved_order_table;
+
+	err |= fdt_create(fdt, PAGE_SIZE);
+	err |= fdt_finish_reservemap(fdt);
+	err |= fdt_begin_node(fdt, "");
+	err |= fdt_property_string(fdt, "compatible", KHO_FDT_COMPATIBLE);
+
+	/* JXX add order table memory address */
+	err |= fdt_property_placeholder(fdt, PROP_PRESERVED_ORDER_TABLE,
+					sizeof(*preserved_order_table),
+					(void **)&preserved_order_table);
+	if (err)
+		goto abort;
+
+	*preserved_order_table = (u64)virt_to_phys(kho_order_table);
+
+	printk("JXX: %s@%d: preserved_order_table value 0x%llx\n", __func__, __LINE__,
+	       *preserved_order_table);
+
+	if (kho_order_table)
+		printk("JXX: %s@%d: kho_order_table->order[0] 0x%llx\n", __func__, __LINE__,
+		       (u64)kho_order_table->orders[0]);
+
+	err |= fdt_end_node(fdt);
+	err |= fdt_finish(fdt);
+
+abort:
+	if (err)
+		pr_err("Failed to convert KHO state tree: %d\n", err);
+
+	return err;
+}
+
 static __init int kho_init(void)
 {
 	int err = 0;
@@ -1379,6 +1436,17 @@ static __init int kho_init(void)
 		err = -ENOMEM;
 		goto err_free_scratch;
 	}
+
+	kho_order_table = (struct kho_order_table *)
+		kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!kho_order_table) {
+		err = -ENOMEM;
+		goto err_free_scratch;
+	}
+
+	err = kho_init_out_fdt();
+	if (err)
+		goto err_free_fdt;
 
 	debugfs_root = debugfs_create_dir("kho", NULL);
 	if (IS_ERR(debugfs_root)) {
@@ -1458,6 +1526,9 @@ static void __init kho_release_scratch(void)
 void __init kho_memory_init(void)
 {
 	struct folio *folio;
+
+	printk("JXX: %s@%d: START ,kho_in.scratch_phys 0x%llx\n", __func__, __LINE__, kho_in.scratch_phys);
+
 
 	if (kho_in.scratch_phys) {
 		kho_scratch = phys_to_virt(kho_in.scratch_phys);
@@ -1540,6 +1611,9 @@ void __init kho_populate(phys_addr_t fdt_phys, u64 fdt_len,
 	 */
 	memblock_set_kho_scratch_only();
 
+	printk("JXX: %s@%d: fdt_phy 0x%llx, scratch_phys 0x%llx\n", __func__, __LINE__,
+	       fdt_phys, scratch_phys);
+
 	kho_in.fdt_phys = fdt_phys;
 	kho_in.scratch_phys = scratch_phys;
 	kho_scratch_cnt = scratch_cnt;
@@ -1566,6 +1640,8 @@ int kho_fill_kimage(struct kimage *image)
 		return 0;
 
 	image->kho.fdt = page_to_phys(kho_out.ser.fdt);
+	printk("JXX: %s@%d: image->kho.fdt 0x%llx\n", __func__, __LINE__, image->kho.fdt);
+
 
 	scratch_size = sizeof(*kho_scratch) * kho_scratch_cnt;
 	scratch = (struct kexec_buf){
